@@ -38,7 +38,7 @@ public sealed record PermissionRule(
         ContractVersion > 0 && PolicyInput.IsKind(Kind) && PolicyInput.IsScope(Scope) &&
         Decision is PermissionDecision.Allow or PermissionDecision.Deny or PermissionDecision.RequireConfirmation &&
         Lifetime is GrantLifetime.Permanent or GrantLifetime.Session or GrantLifetime.Once &&
-        (Lifetime != GrantLifetime.Session || SessionId != Guid.Empty) &&
+        (Lifetime == GrantLifetime.Permanent || SessionId != Guid.Empty) &&
         !Constraints.IsDefault && Constraints.Length <= 32 &&
         Constraints.All(c => c is not null && c.IsValid()) &&
         (RateLimit is null || RateLimit.IsValid()) &&
