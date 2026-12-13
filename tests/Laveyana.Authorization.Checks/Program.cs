@@ -90,6 +90,63 @@ catch (ArgumentException) { }
 try { await evaluator.EvaluateAsync(request, new CancellationToken(true)); throw new Exception("Cancellation ignored"); }
 catch (OperationCanceledException) { }
 Check(await new PolicyPermissionEvaluator(new FailingStore(), validator).EvaluateAsync(request) == PermissionDecision.Deny, "Store failure");
+// Trusted UI approval and exact request binding.
+Replace(rule with { Decision = PermissionDecision.RequireConfirmation });
+var confirmationRequest = request with { RequestId = Guid.NewGuid() };
+var timeout = TimeSpan.FromSeconds(5);
+PermissionConfirmation Begin(PermissionRequest r) =>
+    evaluator.BeginConfirmation(r, timeout) ?? throw new Exception("Expected pending confirmation");
+var ticket = Begin(confirmationRequest);
+Check(evaluator.BeginConfirmation(confirmationRequest, timeout) is null, "Duplicate pending request");
+Check(evaluator.ConsumeConfirmation(ticket.Id, confirmationRequest) == PermissionDecision.Deny, "Pending not allow");
+Check(evaluator.ResolveConfirmation(ticket.Id, true), "Approve");
+Check(!evaluator.ResolveConfirmation(ticket.Id, true), "Duplicate approval");
+await Expect(confirmationRequest, PermissionDecision.RequireConfirmation, "Approval not ambient permission");
+var confirmationResults = await Task.WhenAll(Enumerable.Range(0, 64).Select(_ => Task.Run(() =>
+    evaluator.ConsumeConfirmation(ticket.Id, confirmationRequest))));
+Check(confirmationResults.Count(x => x == PermissionDecision.Allow) == 1, "Approval atomic single use");
+Check(evaluator.BeginConfirmation(confirmationRequest, timeout) is null, "Terminal request tombstone");
+confirmationRequest = request with { RequestId = Guid.NewGuid() };
+ticket = Begin(confirmationRequest);
+Check(evaluator.ResolveConfirmation(ticket.Id, true), "Approve modified test");
+Check(evaluator.ConsumeConfirmation(ticket.Id, confirmationRequest with {
+    Parameters = request.Parameters.SetItem("volume", JsonSerializer.SerializeToElement(0.7))
+}) == PermissionDecision.Deny, "Approval parameter mismatch");
+Check(evaluator.ConsumeConfirmation(ticket.Id, confirmationRequest) == PermissionDecision.Deny, "Mismatch burns approval");
+confirmationRequest = request with { RequestId = Guid.NewGuid() };
+ticket = Begin(confirmationRequest);
+Check(evaluator.ResolveConfirmation(ticket.Id, true), "Approve stale test");
+Replace(rule with { Decision = PermissionDecision.RequireConfirmation });
+Check(evaluator.ConsumeConfirmation(ticket.Id, confirmationRequest) == PermissionDecision.Deny, "Policy revision mismatch");
+confirmationRequest = request with { RequestId = Guid.NewGuid() };
+ticket = Begin(confirmationRequest);
+Check(evaluator.ResolveConfirmation(ticket.Id, true), "Approve timeout test");
+clock.Advance(timeout);
+Check(evaluator.ConsumeConfirmation(ticket.Id, confirmationRequest) == PermissionDecision.Deny, "Expired confirmation");
+confirmationRequest = request with { RequestId = Guid.NewGuid() };
+ticket = Begin(confirmationRequest);
+Check(evaluator.ResolveConfirmation(ticket.Id, false), "Reject");
+Check(evaluator.ConsumeConfirmation(ticket.Id, confirmationRequest) == PermissionDecision.Deny, "Rejected confirmation");
+confirmationRequest = request with { RequestId = Guid.NewGuid() };
+ticket = Begin(confirmationRequest);
+Check(evaluator.ResolveConfirmation(ticket.Id, true), "Approve cancel test");
+Check(evaluator.CancelConfirmation(ticket.Id), "Cancel approved");
+Check(evaluator.ConsumeConfirmation(ticket.Id, confirmationRequest) == PermissionDecision.Deny, "Canceled confirmation");
+confirmationRequest = request with { RequestId = Guid.NewGuid() };
+ticket = Begin(confirmationRequest);
+Check(evaluator.ResolveConfirmation(ticket.Id, true), "Approve trust test");
+validator.Trusted = false;
+Check(evaluator.ConsumeConfirmation(ticket.Id, confirmationRequest) == PermissionDecision.Deny, "Revoked session");
+validator.Trusted = true;
+Replace(rule with { Id = Guid.NewGuid(), Decision = PermissionDecision.RequireConfirmation,
+    Lifetime = GrantLifetime.Once, SessionId = request.SessionId, RateLimit = new PermissionRateLimit(1, timeout) });
+confirmationRequest = request with { RequestId = Guid.NewGuid() };
+ticket = Begin(confirmationRequest);
+Check(evaluator.ResolveConfirmation(ticket.Id, true), "Approve once");
+Check(evaluator.ConsumeConfirmation(ticket.Id, confirmationRequest) == PermissionDecision.Allow, "Confirmed once admission");
+await Expect(request with { RequestId = Guid.NewGuid() }, PermissionDecision.Deny, "Confirmation consumes once grant");
+Replace(rule);
+Check(evaluator.BeginConfirmation(request with { RequestId = Guid.NewGuid() }, timeout) is null, "Ordinary allow does not create confirmation");
 Console.WriteLine("Authorization checks passed.");
 
 sealed class TestValidator : ITrustedRequestValidator

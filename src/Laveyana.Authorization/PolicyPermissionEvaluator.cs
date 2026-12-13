@@ -2,7 +2,7 @@ namespace Laveyana.Authorization;
 
 /// <summary>Receiver-side evaluator. Share one instance for all sessions of a receiver.
 /// A trusted validator is mandatory; the DTO is never accepted as identity proof.</summary>
-public sealed class PolicyPermissionEvaluator : IPermissionEvaluator
+public sealed partial class PolicyPermissionEvaluator : IPermissionEvaluator, IPermissionConfirmationService
 {
     private const int MaximumConsumedGrants = 65_536;
     private const int MaximumRateRules = 4096;
@@ -35,7 +35,7 @@ public sealed class PolicyPermissionEvaluator : IPermissionEvaluator
             lock (_gate)
             {
                 cancellationToken.ThrowIfCancellationRequested();
-                return ValueTask.FromResult(EvaluateLocked(request, cancellationToken));
+                return ValueTask.FromResult(EvaluateLocked(request, cancellationToken, out _));
             }
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
@@ -49,10 +49,14 @@ public sealed class PolicyPermissionEvaluator : IPermissionEvaluator
         }
     }
 
-    private PermissionDecision EvaluateLocked(PermissionRequest request, CancellationToken cancellationToken)
+    private PermissionDecision EvaluateLocked(PermissionRequest request, CancellationToken cancellationToken,
+        out long revision, bool confirmationOnly = false, PendingApproval? approval = null)
     {
+        revision = -1;
         var snapshot = _store.Read();
-        if (snapshot is null) return PermissionDecision.Deny;
+        if (snapshot is null || approval is not null && approval.Ticket.PolicyRevision != snapshot.Revision)
+            return PermissionDecision.Deny;
+        revision = snapshot.Revision;
         var utc = _clock.GetUtcNow();
         var stamp = _clock.GetTimestamp();
         if (++_sweepCounter >= 256)
@@ -74,6 +78,8 @@ public sealed class PolicyPermissionEvaluator : IPermissionEvaluator
         }
 
         if (grant is null || !grant.Constraints.All(c => c.Allows(request.Parameters)))
+            return PermissionDecision.Deny;
+        if ((confirmationOnly || approval is not null) && grant.Decision != PermissionDecision.RequireConfirmation)
             return PermissionDecision.Deny;
         if (grant.Lifetime == GrantLifetime.Once &&
             (_consumed.Contains(grant.Id) || _consumed.Count >= MaximumConsumedGrants))
@@ -110,8 +116,10 @@ public sealed class PolicyPermissionEvaluator : IPermissionEvaluator
         cancellationToken.ThrowIfCancellationRequested();
 
         // Confirmation is not a permission and must not consume an allow quota.
-        if (grant.Decision != PermissionDecision.Allow)
+        if (grant.Decision == PermissionDecision.RequireConfirmation && approval is null)
             return PermissionDecision.RequireConfirmation;
+        if (approval is not null && IsExpired(approval, _clock.GetTimestamp()))
+            return PermissionDecision.Deny;
 
         if (grant.RateLimit is { } acceptedLimit)
         {
