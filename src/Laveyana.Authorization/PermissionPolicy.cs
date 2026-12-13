@@ -1,0 +1,138 @@
+using System.Collections.Immutable;
+
+namespace Laveyana.Authorization;
+
+public enum GrantLifetime { Unknown = 0, Permanent, Session, Once }
+
+/// <summary>Exact direction, key, installation, recipient, operation, version, kind and scope.
+/// Empty scope means the unscoped operation, never a wildcard.</summary>
+public sealed record PermissionRule(
+    Guid Id,
+    string SenderId,
+    Guid InstallationId,
+    string AuthenticatedKeyId,
+    string RecipientId,
+    string OperationId,
+    int ContractVersion,
+    PermissionOperationKind Kind,
+    string Scope,
+    PermissionDecision Decision)
+{
+    public GrantLifetime Lifetime { get; init; } = GrantLifetime.Permanent;
+    public Guid SessionId { get; init; }
+    public DateTimeOffset? ExpiresAt { get; init; }
+    public ImmutableArray<ParameterConstraint> Constraints { get; init; } = [];
+    public PermissionRateLimit? RateLimit { get; init; }
+
+    internal bool Matches(PermissionRequest request) =>
+        SenderId == request.SenderId && InstallationId == request.InstallationId &&
+        AuthenticatedKeyId == request.AuthenticatedKeyId && RecipientId == request.RecipientId &&
+        OperationId == request.OperationId && ContractVersion == request.ContractVersion &&
+        Kind == request.Kind && Scope == request.Scope &&
+        (SessionId == Guid.Empty || SessionId == request.SessionId);
+
+    internal bool IsValid() =>
+        Id != Guid.Empty && PolicyInput.IsIdentifier(SenderId, 128) &&
+        PolicyInput.IsIdentifier(RecipientId, 128) && InstallationId != Guid.Empty &&
+        PolicyInput.IsKeyId(AuthenticatedKeyId) && PolicyInput.IsIdentifier(OperationId, 160) &&
+        ContractVersion > 0 && PolicyInput.IsKind(Kind) && PolicyInput.IsScope(Scope) &&
+        Decision is PermissionDecision.Allow or PermissionDecision.Deny or PermissionDecision.RequireConfirmation &&
+        Lifetime is GrantLifetime.Permanent or GrantLifetime.Session or GrantLifetime.Once &&
+        (Lifetime != GrantLifetime.Session || SessionId != Guid.Empty) &&
+        !Constraints.IsDefault && Constraints.Length <= 32 &&
+        Constraints.All(c => c is not null && c.IsValid()) &&
+        (RateLimit is null || RateLimit.IsValid()) &&
+        // Deny is unconditional for the matched tuple; no consumable or conditional denies.
+        (Decision != PermissionDecision.Deny ||
+            (Lifetime == GrantLifetime.Permanent && Constraints.IsEmpty && RateLimit is null));
+}
+
+public sealed class PolicySnapshot
+{
+    public const int MaximumRules = 4096;
+    public long Revision { get; }
+    public ImmutableArray<PermissionRule> Rules { get; }
+
+    public PolicySnapshot(long revision, IEnumerable<PermissionRule> rules)
+    {
+        ArgumentNullException.ThrowIfNull(rules);
+        if (revision < 0) throw new ArgumentOutOfRangeException(nameof(revision));
+        var entries = rules.Take(MaximumRules + 1).ToImmutableArray();
+        if (entries.Length > MaximumRules || entries.Any(r => r is null || !r.IsValid()) ||
+            entries.Select(r => r.Id).Distinct().Count() != entries.Length)
+            throw new ArgumentException("Invalid policy rules.", nameof(rules));
+        Revision = revision;
+        Rules = entries;
+    }
+}
+
+/// <summary>Return the validated, currently active immutable snapshot, or null when unavailable.
+/// Revisions must strictly increase on replacement and must never be reused.</summary>
+public interface IPermissionPolicyStore
+{
+    PolicySnapshot? Read();
+}
+
+public sealed class InMemoryPermissionPolicyStore : IPermissionPolicyStore
+{
+    private PolicySnapshot _snapshot;
+
+    public InMemoryPermissionPolicyStore(PolicySnapshot? initial = null) =>
+        _snapshot = initial ?? new PolicySnapshot(0, []);
+
+    public PolicySnapshot Read() => Volatile.Read(ref _snapshot);
+
+    /// <summary>Optimistic update. Rejected edits never change active policy.</summary>
+    public bool TryReplace(long expectedRevision, PolicySnapshot replacement)
+    {
+        ArgumentNullException.ThrowIfNull(replacement);
+        var current = Read();
+        return current.Revision == expectedRevision &&
+            replacement.Revision > current.Revision &&
+            ReferenceEquals(Interlocked.CompareExchange(ref _snapshot, replacement, current), current);
+    }
+}
+
+internal static class PolicyInput
+{
+    internal static bool IsIdentifier(string? value, int maximum)
+    {
+        if (string.IsNullOrEmpty(value) || value.Length > maximum) return false;
+        bool start = true;
+        foreach (char c in value)
+        {
+            if (c == '.')
+            {
+                if (start) return false;
+                start = true;
+            }
+            else if (c is >= 'a' and <= 'z' or >= '0' and <= '9')
+                start = false;
+            else return false;
+        }
+        return !start;
+    }
+
+    // Opaque bounded key ID; production adapter must enforce canonical SHA-256 SPKI binding.
+    internal static bool IsKeyId(string? value) =>
+        !string.IsNullOrEmpty(value) && value.Length <= 128 &&
+        value.All(c => c is >= 'a' and <= 'z' or >= 'A' and <= 'Z' or >= '0' and <= '9' or '-' or '_');
+
+    internal static bool IsScope(string? value) =>
+        value is not null && value.Length <= 256 && !value.Any(char.IsControl);
+
+    internal static bool IsKind(PermissionOperationKind kind) =>
+        kind is PermissionOperationKind.Command or PermissionOperationKind.Query or
+            PermissionOperationKind.Event or PermissionOperationKind.Stream;
+
+    internal static bool IsRequestValid(PermissionRequest? request) =>
+        request is not null && IsIdentifier(request.SenderId, 128) &&
+        IsIdentifier(request.RecipientId, 128) && IsKeyId(request.AuthenticatedKeyId) &&
+        IsIdentifier(request.OperationId, 160) && request.ContractVersion > 0 &&
+        request.InstallationId != Guid.Empty && request.SessionId != Guid.Empty &&
+        request.RequestId != Guid.Empty && IsKind(request.Kind) && IsScope(request.Scope) &&
+        request.Parameters is not null && request.Parameters.Count <= 64 &&
+        request.Parameters.KeyComparer.Equals(StringComparer.Ordinal) &&
+        request.Parameters.All(p => IsIdentifier(p.Key, 128) &&
+            p.Value.ValueKind != System.Text.Json.JsonValueKind.Undefined);
+}
