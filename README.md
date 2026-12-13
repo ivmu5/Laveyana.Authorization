@@ -2,17 +2,28 @@
 
 English | [Русский](README.ru.md)
 
-Fail-closed authorization contracts for individual operations.
+Receiver-side, operation-scoped authorization for local application communication. Deny by default, independent of transport and UI. MIT licensed.
 
-## Status
+## Current status
 
-Initial scaffold, not production-ready. No MAUI, network services or other Laveyana packages required. Cross-library dependencies will be added after API agreement. Build and execution of checks are not yet verified.
+Development candidate. Exact grants, immutable in-memory policy snapshots, typed parameter constraints, rolling rate limits and session-bound one-time grants. Confirmation is a separate decision, not an admission. Local confirmation tickets are single-use and bound to the exact request and policy revision. Includes advisory inspection, bounded decision audit and a strict versioned policy codec. Includes a disposable event/stream gate that revalidates each delivery and invalidates on policy changes. Production authentication/UI adapters and OS-protected durable policy storage are not finished.
 
-Operation-scoped permission request metadata, explicit allow/deny/confirmation decisions, and a deny-all evaluator. No persistent policy engine, user confirmation UI or trust verification is implemented.
+## Usage
+
+```csharp
+using Laveyana.Authorization;
+
+var store = new InMemoryPermissionPolicyStore();
+IPermissionEvaluator evaluator = new PolicyPermissionEvaluator(store, trustedValidator);
+var decision = await evaluator.EvaluateAsync(validatedRequest, cancellationToken);
+// Dispatch only when decision == PermissionDecision.Allow.
+```
+
+The host supplies trustedValidator and validatedRequest from the real authenticated session and schema-validation boundary. Never authorize directly from remote DTOs. Empty policy denies all. See [integration handoff](docs/integration/HANDOFF.md) for precise contracts, limitations and update semantics.
 
 ## Build and checks
 
-Requires the .NET 10 SDK. Checks are a dependency-free console project; a nonzero exit code indicates failure. GitHub Actions builds on Windows and Linux, runs checks and retains NuGet packages as artifacts. Publishing to NuGet.org is not enabled.
+.NET 10 SDK required. Dependency-free console checks, Windows/Linux CI; packages retained as artifacts only.
 
 ```sh
 dotnet restore Laveyana.Authorization.slnx
@@ -21,30 +32,4 @@ dotnet run --project tests/Laveyana.Authorization.Checks -c Release --no-build
 dotnet pack src/Laveyana.Authorization -c Release --no-build -o artifacts/packages
 ```
 
-## API example
-
-```csharp
-using Laveyana.Authorization;
-
-IPermissionEvaluator policy = new DenyAllPermissionEvaluator();
-var result = await policy.EvaluateAsync(
-    new PermissionRequest("sender", "target", "key-id", "lavpulse.playback.volume.set", 1));
-```
-
-## Structure
-
-```text
-src/Laveyana.Authorization/
-tests/Laveyana.Authorization.Checks/
-.github/workflows/verify.yml
-Directory.Build.props
-Laveyana.Authorization.slnx
-```
-
-## Next steps
-
-Integrate authenticated identities, Registry and Contracts. Build policy matching by sender, recipient, operation and contract version; enforce parameter constraints, confirmation, revocation, rate limits and auditing in the receiving process.
-
-## License
-
-[MIT](LICENSE). This license applies to this library, not the end-user applications.
+[MIT License](LICENSE)
