@@ -10,6 +10,7 @@ public sealed partial class PolicyPermissionEvaluator : IPermissionEvaluator, IP
     private readonly IPermissionPolicyStore _store;
     private readonly ITrustedRequestValidator _validator;
     private readonly TimeProvider _clock;
+    private readonly IPermissionAuditSink? _audit;
     private readonly object _gate = new();
     private readonly HashSet<Guid> _consumed = new();
     private readonly Dictionary<Guid, RateState> _rates = new();
@@ -17,46 +18,73 @@ public sealed partial class PolicyPermissionEvaluator : IPermissionEvaluator, IP
     private int _sweepCounter;
 
     public PolicyPermissionEvaluator(IPermissionPolicyStore store, ITrustedRequestValidator validator,
-        TimeProvider? clock = null)
+        TimeProvider? clock = null) : this(store, validator, clock, null) { }
+
+    public PolicyPermissionEvaluator(IPermissionPolicyStore store, ITrustedRequestValidator validator,
+        TimeProvider? clock, IPermissionAuditSink? audit)
     {
         _store = store ?? throw new ArgumentNullException(nameof(store));
         _validator = validator ?? throw new ArgumentNullException(nameof(validator));
         _clock = clock ?? TimeProvider.System;
+        _audit = audit;
     }
 
     public ValueTask<PermissionDecision> EvaluateAsync(PermissionRequest request,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default) =>
+        ValueTask.FromResult(EvaluateCore(request, false, cancellationToken).Decision);
+
+    /// <summary>Advisory current decision, not an admission. Does not spend a grant, rate slot or ticket.</summary>
+    public PermissionInspection Inspect(PermissionRequest request, CancellationToken cancellationToken = default) =>
+        EvaluateCore(request, true, cancellationToken);
+
+    private PermissionInspection EvaluateCore(PermissionRequest request, bool inspect, CancellationToken cancellationToken)
     {
-        cancellationToken.ThrowIfCancellationRequested();
+        var trace = new DecisionTrace();
+        PermissionDecision decision = PermissionDecision.Deny;
         try
         {
-            if (!PolicyInput.IsRequestValid(request) || !_validator.IsTrusted(request))
-                return ValueTask.FromResult(PermissionDecision.Deny);
-            lock (_gate)
+            cancellationToken.ThrowIfCancellationRequested();
+            if (!PolicyInput.IsRequestValid(request))
+                trace.Reason = PermissionReason.InvalidRequest;
+            else if (!_validator.IsTrusted(request))
+                trace.Reason = PermissionReason.UntrustedRequest;
+            else
             {
-                cancellationToken.ThrowIfCancellationRequested();
-                return ValueTask.FromResult(EvaluateLocked(request, cancellationToken, out _));
+                lock (_gate)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    decision = EvaluateLocked(request, cancellationToken, out _, preview: inspect, trace: trace);
+                }
             }
+            return new PermissionInspection(decision, trace.Reason, trace.Revision, trace.RuleId);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
+            trace.Reason = PermissionReason.Cancelled;
             throw;
         }
         catch (Exception)
         {
-            // Invalid input, disposed JSON, unavailable adapter/store: never allow.
-            return ValueTask.FromResult(PermissionDecision.Deny);
+            trace.Reason = PermissionReason.DependencyFailure;
+            return new PermissionInspection(PermissionDecision.Deny, trace.Reason, trace.Revision, trace.RuleId);
+        }
+        finally
+        {
+            PublishAudit(request, decision, inspect ? PermissionAuditPhase.Inspection : PermissionAuditPhase.Evaluation, trace);
         }
     }
 
     private PermissionDecision EvaluateLocked(PermissionRequest request, CancellationToken cancellationToken,
-        out long revision, bool confirmationOnly = false, PendingApproval? approval = null)
+        out long revision, bool confirmationOnly = false, PendingApproval? approval = null,
+        bool preview = false, DecisionTrace? trace = null)
     {
         revision = -1;
         var snapshot = _store.Read();
-        if (snapshot is null || approval is not null && approval.Ticket.PolicyRevision != snapshot.Revision)
-            return PermissionDecision.Deny;
+        if (snapshot is null) return Denied(trace, PermissionReason.PolicyUnavailable);
         revision = snapshot.Revision;
+        if (trace is not null) trace.Revision = revision;
+        if (approval is not null && approval.Ticket.PolicyRevision != revision)
+            return Denied(trace, PermissionReason.PolicyChanged);
         var utc = _clock.GetUtcNow();
         var stamp = _clock.GetTimestamp();
         if (++_sweepCounter >= 256)
@@ -71,19 +99,24 @@ public sealed partial class PolicyPermissionEvaluator : IPermissionEvaluator, IP
             if (!rule.Matches(request) || rule.ExpiresAt is { } expiry && expiry <= utc)
                 continue;
             if (rule.Decision == PermissionDecision.Deny)
-                return PermissionDecision.Deny;
+            {
+                if (trace is not null) trace.RuleId = rule.Id;
+                return Denied(trace, PermissionReason.ExplicitDeny);
+            }
             // Do not silently choose a less restrictive grant in ambiguous configurations.
-            if (grant is not null) return PermissionDecision.Deny;
+            if (grant is not null) return Denied(trace, PermissionReason.AmbiguousRules);
             grant = rule;
         }
 
-        if (grant is null || !grant.Constraints.All(c => c.Allows(request.Parameters)))
-            return PermissionDecision.Deny;
+        if (grant is null) return Denied(trace, PermissionReason.NoActiveGrant);
+        if (trace is not null) trace.RuleId = grant.Id;
+        if (!grant.Constraints.All(c => c.Allows(request.Parameters)))
+            return Denied(trace, PermissionReason.ConstraintRejected);
         if ((confirmationOnly || approval is not null) && grant.Decision != PermissionDecision.RequireConfirmation)
-            return PermissionDecision.Deny;
+            return Denied(trace, PermissionReason.ConfirmationInvalid);
         if (grant.Lifetime == GrantLifetime.Once &&
             (_consumed.Contains(grant.Id) || _consumed.Count >= MaximumConsumedGrants))
-            return PermissionDecision.Deny;
+            return Denied(trace, PermissionReason.OneTimeUnavailable);
 
         RateState? rate = null;
         if (grant.RateLimit is { } limit)
@@ -97,29 +130,37 @@ public sealed partial class PolicyPermissionEvaluator : IPermissionEvaluator, IP
                     rate = null;
                 }
                 else if (rate.Limit != limit || rate.Timestamps.Count >= limit.MaximumCalls)
-                    return PermissionDecision.Deny;
+                    return Denied(trace, PermissionReason.RateLimited);
             }
             if (_rateEntries >= MaximumRateEntries || rate is null && _rates.Count >= MaximumRateRules)
             {
                 Sweep(stamp);
                 if (_rateEntries >= MaximumRateEntries || rate is null && _rates.Count >= MaximumRateRules)
-                    return PermissionDecision.Deny;
+                    return Denied(trace, PermissionReason.RateLimited);
             }
         }
 
         // Recheck identity, cancellation, expiry and policy revision before committing state.
         // Changes after this linearization point cannot retroactively stop a started handler.
-        if (!_validator.IsTrusted(request) ||
-            grant.ExpiresAt is { } finalExpiry && finalExpiry <= _clock.GetUtcNow() ||
-            _store.Read()?.Revision != snapshot.Revision)
-            return PermissionDecision.Deny;
+        if (!_validator.IsTrusted(request)) return Denied(trace, PermissionReason.UntrustedRequest);
+        if (grant.ExpiresAt is { } finalExpiry && finalExpiry <= _clock.GetUtcNow())
+            return Denied(trace, PermissionReason.NoActiveGrant);
+        if (_store.Read()?.Revision != snapshot.Revision) return Denied(trace, PermissionReason.PolicyChanged);
         cancellationToken.ThrowIfCancellationRequested();
 
         // Confirmation is not a permission and must not consume an allow quota.
         if (grant.Decision == PermissionDecision.RequireConfirmation && approval is null)
+        {
+            if (trace is not null) trace.Reason = PermissionReason.ConfirmationRequired;
             return PermissionDecision.RequireConfirmation;
+        }
         if (approval is not null && IsExpired(approval, _clock.GetTimestamp()))
-            return PermissionDecision.Deny;
+            return Denied(trace, PermissionReason.ConfirmationInvalid);
+        if (preview)
+        {
+            if (trace is not null) trace.Reason = PermissionReason.Granted;
+            return PermissionDecision.Allow;
+        }
 
         if (grant.RateLimit is { } acceptedLimit)
         {
@@ -132,6 +173,7 @@ public sealed partial class PolicyPermissionEvaluator : IPermissionEvaluator, IP
             _rateEntries++;
         }
         if (grant.Lifetime == GrantLifetime.Once) _consumed.Add(grant.Id);
+        if (trace is not null) trace.Reason = PermissionReason.Granted;
         return PermissionDecision.Allow;
     }
 

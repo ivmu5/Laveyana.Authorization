@@ -15,6 +15,8 @@ public sealed record ParameterConstraint(string Parameter, ParameterConstraintKi
 
     internal bool IsValid() =>
         PolicyInput.IsParameterName(Parameter) && !Values.IsDefault &&
+        Values.Length <= 128 && Values.All(v => v is not null && v.Length <= 1024) &&
+        double.IsFinite(Minimum) && double.IsFinite(Maximum) &&
         (Kind switch
         {
             ParameterConstraintKind.NumberRange => double.IsFinite(Minimum) &&

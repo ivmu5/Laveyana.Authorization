@@ -93,23 +93,32 @@ public sealed partial class PolicyPermissionEvaluator
     public PermissionDecision ConsumeConfirmation(Guid confirmationId, PermissionRequest request,
         CancellationToken cancellationToken = default)
     {
-        lock (_gate)
+        var trace = new DecisionTrace();
+        PermissionDecision decision = PermissionDecision.Deny;
+        try
         {
-            try
+            lock (_gate)
             {
                 if (!_approvals.TryGetValue(confirmationId, out var item) || item.State != ApprovalState.Approved)
-                    return PermissionDecision.Deny;
-                // Burn on attempt, including cancellation, mismatch and failed revalidation.
+                    return Denied(trace, PermissionReason.ConfirmationInvalid);
                 item.State = ApprovalState.Terminal;
+                trace.Revision = item.Ticket.PolicyRevision;
                 cancellationToken.ThrowIfCancellationRequested();
                 if (IsExpired(item, _clock.GetTimestamp()) || !PolicyInput.IsRequestValid(request) ||
-                    !SameRequest(item.Ticket.Request, request) || !_validator.IsTrusted(request))
-                    return PermissionDecision.Deny;
-                return EvaluateLocked(request, cancellationToken, out _, approval: item);
+                    !SameRequest(item.Ticket.Request, request))
+                    return Denied(trace, PermissionReason.ConfirmationInvalid);
+                if (!_validator.IsTrusted(request)) return Denied(trace, PermissionReason.UntrustedRequest);
+                decision = EvaluateLocked(request, cancellationToken, out _, approval: item, trace: trace);
+                return decision;
             }
-            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { throw; }
-            catch (Exception) { return PermissionDecision.Deny; }
         }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            trace.Reason = PermissionReason.Cancelled;
+            throw;
+        }
+        catch (Exception) { return Denied(trace, PermissionReason.DependencyFailure); }
+        finally { PublishAudit(request, decision, PermissionAuditPhase.ConfirmationConsumption, trace); }
     }
 
     private bool IsExpired(PendingApproval item, long timestamp) =>

@@ -6,7 +6,7 @@ Receiver-side, operation-scoped authorization for local application communicatio
 
 ## Current status
 
-Development candidate. Exact grants, immutable in-memory policy snapshots, typed parameter constraints, rolling rate limits and session-bound one-time grants. Confirmation is a separate decision, not an admission. Local confirmation tickets are single-use and bound to the exact request and policy revision. Production authentication/UI adapters, audit and durable policy storage are not finished.
+Development candidate. Exact grants, immutable in-memory policy snapshots, typed parameter constraints, rolling rate limits and session-bound one-time grants. Confirmation is a separate decision, not an admission. Local confirmation tickets are single-use and bound to the exact request and policy revision. Includes advisory inspection, bounded decision audit and a strict versioned policy codec. Production authentication/UI adapters and OS-protected durable policy storage are not finished.
 
 ## Usage
 

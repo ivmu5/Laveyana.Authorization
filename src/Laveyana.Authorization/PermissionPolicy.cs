@@ -73,7 +73,22 @@ public interface IPermissionPolicyStore
     PolicySnapshot? Read();
 }
 
-public sealed class InMemoryPermissionPolicyStore : IPermissionPolicyStore
+/// <summary>Local administrative port. Never expose as an unrestricted remote endpoint.
+/// Durable implementations must atomically persist and activate a validated replacement,
+/// reject stale revisions, and make Read return null if the active policy cannot be trusted.
+/// Initial provisioning must be explicit; unreadable data is not an empty policy.</summary>
+public interface IPermissionPolicyEditor : IPermissionPolicyStore
+{
+    bool TryReplace(long expectedRevision, PolicySnapshot replacement);
+}
+
+/// <summary>Contract for a host-provided durable store. The host owns OS permissions,
+/// atomic recovery, rollback protection and migration. No key material belongs here.</summary>
+public interface IDurablePermissionPolicyStore : IPermissionPolicyEditor
+{
+}
+
+public sealed class InMemoryPermissionPolicyStore : IPermissionPolicyEditor
 {
     private PolicySnapshot _snapshot;
 

@@ -147,6 +147,46 @@ Check(evaluator.ConsumeConfirmation(ticket.Id, confirmationRequest) == Permissio
 await Expect(request with { RequestId = Guid.NewGuid() }, PermissionDecision.Deny, "Confirmation consumes once grant");
 Replace(rule);
 Check(evaluator.BeginConfirmation(request with { RequestId = Guid.NewGuid() }, timeout) is null, "Ordinary allow does not create confirmation");
+// R05: read-only inspection never spends grants; audit is bounded and payload-free.
+var sink = new InMemoryPermissionAuditSink(3);
+var audited = new PolicyPermissionEvaluator(store, validator, clock, sink);
+Replace(rule with { Id = Guid.NewGuid(), Lifetime = GrantLifetime.Once, SessionId = request.SessionId,
+    RateLimit = new PermissionRateLimit(1, timeout) });
+Check(audited.Inspect(request).Decision == PermissionDecision.Allow, "Inspect allow");
+Check(audited.Inspect(request).Decision == PermissionDecision.Allow, "Inspect does not consume");
+Check(await audited.EvaluateAsync(request) == PermissionDecision.Allow, "Admission after inspection");
+Check(audited.Inspect(request).Reason == PermissionReason.OneTimeUnavailable, "Inspect consumed grant");
+Check(sink.Read().Length == 3 && sink.EvictedCount == 1, "Bounded audit");
+Check(sink.Read()[2].Phase == PermissionAuditPhase.Inspection &&
+    sink.Read()[2].PolicyRevision == store.Read().Revision &&
+    sink.Read()[2].RuleId == store.Read().Rules[0].Id, "Audit metadata");
+Replace(rule);
+var throwingAudit = new PolicyPermissionEvaluator(store, validator, clock, new FailingAudit());
+Check(await throwingAudit.EvaluateAsync(request) == PermissionDecision.Allow &&
+    throwingAudit.AuditFailureCount == 1, "Audit failure observable; does not change policy");
+Replace(rule with { Decision = PermissionDecision.RequireConfirmation });
+confirmationRequest = request with { RequestId = Guid.NewGuid() };
+ticket = audited.BeginConfirmation(confirmationRequest, timeout) ?? throw new Exception("Audit confirmation");
+Check(audited.ResolveConfirmation(ticket.Id, true), "Audit approval");
+Check(audited.ConsumeConfirmation(ticket.Id, confirmationRequest) == PermissionDecision.Allow, "Audit confirmed admission");
+Check(sink.Read()[^1].Phase == PermissionAuditPhase.ConfirmationConsumption &&
+    sink.Read()[^1].Reason == PermissionReason.Granted, "Audit confirmation phase");
+
+// Strict policy format: round trip, missing fields, duplicate fields, unknown version and bounds.
+Replace(rule with { RateLimit = new PermissionRateLimit(5, timeout) });
+Check(PermissionPolicyDocument.TryEncode(store.Read(), out var bytes), "Encode policy");
+Check(PermissionPolicyDocument.TryDecode(bytes!, out var decoded) &&
+    decoded!.Revision == store.Read().Revision && decoded.Rules.Length == 1 &&
+    decoded.Rules[0].RateLimit == store.Read().Rules[0].RateLimit &&
+    decoded.Rules[0].Constraints[0].Maximum == 0.8, "Decode policy");
+string json = System.Text.Encoding.UTF8.GetString(bytes!);
+bool DecodeText(string value) => PermissionPolicyDocument.TryDecode(System.Text.Encoding.UTF8.GetBytes(value), out _);
+Check(!DecodeText(json.Replace("\"formatVersion\":1", "\"formatVersion\":2")), "Unknown format");
+Check(!DecodeText(json.Replace("\"formatVersion\":1", "\"formatVersion\":1,\"formatVersion\":1")), "Duplicate property");
+Check(!DecodeText(json.Replace("\"lifetime\":1,", "")), "Missing lifetime");
+Check(!DecodeText(json.Replace("\"formatVersion\":1", "\"formatVersion\":1,\"unexpected\":0")), "Unknown property");
+Check(!DecodeText("{"), "Corrupted policy");
+Check(!PermissionPolicyDocument.TryDecode(new byte[PermissionPolicyDocument.MaximumBytes + 1], out _), "Oversized policy");
 Console.WriteLine("Authorization checks passed.");
 
 sealed class TestValidator : ITrustedRequestValidator
@@ -168,4 +208,9 @@ sealed class TestClock : TimeProvider
 sealed class FailingStore : IPermissionPolicyStore
 {
     public PolicySnapshot? Read() => throw new InvalidOperationException();
+}
+
+sealed class FailingAudit : IPermissionAuditSink
+{
+    public void Record(PermissionAuditEntry entry) => throw new InvalidOperationException();
 }
