@@ -6,7 +6,7 @@ public enum PermissionReason
 {
     Unknown = 0, InvalidRequest, UntrustedRequest, PolicyUnavailable, PolicyChanged,
     NoActiveGrant, ExplicitDeny, AmbiguousRules, ConstraintRejected, OneTimeUnavailable,
-    RateLimited, ConfirmationRequired, ConfirmationInvalid, Granted, DependencyFailure, Cancelled
+    RateLimited, ConfirmationRequired, ConfirmationInvalid, Granted, DependencyFailure, Cancelled, SubscriptionNotAllowed
 }
 
 public enum PermissionAuditPhase { Evaluation = 1, Inspection, ConfirmationConsumption }

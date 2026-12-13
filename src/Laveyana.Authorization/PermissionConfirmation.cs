@@ -44,7 +44,7 @@ public sealed partial class PolicyPermissionEvaluator
                         a.Ticket.Request.RequestId == request.RequestId))
                     return null;
                 var frozen = Freeze(request);
-                if (frozen is null || EvaluateLocked(request, cancellationToken, out long revision,
+                if (frozen is null || EvaluateLocked(frozen, cancellationToken, out long revision,
                     confirmationOnly: true) != PermissionDecision.RequireConfirmation)
                     return null;
                 cancellationToken.ThrowIfCancellationRequested();
@@ -67,7 +67,7 @@ public sealed partial class PolicyPermissionEvaluator
                 SweepApprovals(_clock.GetTimestamp());
                 if (!_approvals.TryGetValue(confirmationId, out var item) || item.State != ApprovalState.Pending)
                     return false;
-                if (_store.Read()?.Revision != item.Ticket.PolicyRevision)
+                if (_store.Read()?.Revision != item.Ticket.PolicyRevision || !_validator.IsTrusted(item.Ticket.Request))
                 {
                     item.State = ApprovalState.Terminal;
                     return false;

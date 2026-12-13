@@ -187,6 +187,69 @@ Check(!DecodeText(json.Replace("\"lifetime\":1,", "")), "Missing lifetime");
 Check(!DecodeText(json.Replace("\"formatVersion\":1", "\"formatVersion\":1,\"unexpected\":0")), "Unknown property");
 Check(!DecodeText("{"), "Corrupted policy");
 Check(!PermissionPolicyDocument.TryDecode(new byte[PermissionPolicyDocument.MaximumBytes + 1], out _), "Oversized policy");
+// R06: explicit deny reason is independent of order; exact index must not broaden matches.
+Replace(rule, rule with { Id = Guid.NewGuid() }, rule with { Id = Guid.NewGuid(), Decision = PermissionDecision.Deny, Constraints = [] });
+Check(audited.Inspect(request).Reason == PermissionReason.ExplicitDeny, "Deny reason wins over ambiguity");
+var unrelated = Enumerable.Range(0, 1000).Select(i => rule with { Id = Guid.NewGuid(), OperationId = "test.operation." + i }).ToArray();
+Replace([.. unrelated, rule]);
+Check(audited.Inspect(request).Decision == PermissionDecision.Allow, "Indexed exact match");
+Check(audited.Inspect(request with { ContractVersion = 2 }).Decision == PermissionDecision.Deny, "Indexed version mismatch");
+try
+{
+    _ = new PolicySnapshot(1, [rule with { Scope = new string((char)0xd800, 1) }]);
+    throw new Exception("Invalid Unicode scope accepted");
+}
+catch (ArgumentException) { }
+try
+{
+    var largeConstraint = new ParameterConstraint("volume", ParameterConstraintKind.StringEnum)
+    { Values = Enumerable.Repeat(new string('x', 1024), 128).ToImmutableArray() };
+    _ = new PolicySnapshot(1, [rule with { Constraints = Enumerable.Repeat(largeConstraint, 32).ToImmutableArray() }]);
+    throw new Exception("Excessive aggregate policy accepted");
+}
+catch (ArgumentException) { }
+
+// Subscription opening and each delivery are distinct admissions; old revisions cannot reopen a lease.
+var eventRequest = request with { Kind = PermissionOperationKind.Event, OperationId = "lavpulse.playback.changed", RequestId = Guid.NewGuid() };
+var eventRule = rule with { Id = Guid.NewGuid(), Kind = eventRequest.Kind, OperationId = eventRequest.OperationId,
+    RateLimit = new PermissionRateLimit(2, timeout) };
+Replace(eventRule);
+using var subscription = audited.TryOpenSubscription(eventRequest) ?? throw new Exception("Open subscription");
+PermissionRequest Delivery() => eventRequest with { RequestId = Guid.NewGuid() };
+Check(subscription.AuthorizeDelivery(Delivery()) == PermissionDecision.Allow, "Delivery allowed");
+Check(subscription.AuthorizeDelivery(Delivery()) == PermissionDecision.Deny && !subscription.IsClosed, "Rate drop not terminal");
+clock.Advance(timeout);
+Check(subscription.AuthorizeDelivery(Delivery()) == PermissionDecision.Allow, "Rate window recovered");
+Replace();
+Check(subscription.AuthorizeDelivery(Delivery()) == PermissionDecision.Deny && subscription.IsClosed, "Revocation closes subscription");
+Replace(eventRule);
+Check(subscription.AuthorizeDelivery(Delivery()) == PermissionDecision.Deny, "Revoked subscription cannot resurrect");
+clock.Advance(timeout);
+using var second = audited.TryOpenSubscription(eventRequest with { RequestId = Guid.NewGuid() }) ?? throw new Exception("Reopen");
+validator.Trusted = false;
+Check(second.AuthorizeDelivery(Delivery()) == PermissionDecision.Deny && second.IsClosed, "Revoked trust closes subscription");
+validator.Trusted = true;
+Replace(eventRule with { Decision = PermissionDecision.RequireConfirmation, RateLimit = null });
+Check(audited.TryOpenSubscription(eventRequest) is null, "Confirmation subscription unsupported");
+Replace(eventRule with { Lifetime = GrantLifetime.Once, SessionId = request.SessionId, RateLimit = null });
+Check(audited.TryOpenSubscription(eventRequest) is null, "Once subscription unsupported");
+Check(audited.Inspect(eventRequest).Decision == PermissionDecision.Allow, "Rejected subscription does not spend once");
+Check(audited.TryOpenSubscription(request) is null, "Command is not subscription");
+var streamRequest = eventRequest with { Kind = PermissionOperationKind.Stream };
+Replace(eventRule with { Kind = PermissionOperationKind.Stream, RateLimit = null });
+using var stream = audited.TryOpenSubscription(streamRequest) ?? throw new Exception("Open stream");
+Check(stream.AuthorizeDelivery(streamRequest with { RequestId = Guid.NewGuid(), Scope = "deck/2" }) == PermissionDecision.Deny &&
+    stream.IsClosed, "Stream scope mismatch");
+Replace(eventRule with { RateLimit = null });
+using var disposed = audited.TryOpenSubscription(eventRequest) ?? throw new Exception("Open disposable");
+disposed.Dispose();
+Check(disposed.AuthorizeDelivery(Delivery()) == PermissionDecision.Deny, "Disposed subscription");
+
+// Policy revision changes during final validation deny, including stale confirmation.
+Replace(rule);
+var changingValidator = new CallbackValidator(() => Replace(rule));
+var changingEvaluator = new PolicyPermissionEvaluator(store, changingValidator, clock);
+Check(await changingEvaluator.EvaluateAsync(request) == PermissionDecision.Deny, "Policy revision race");
 Console.WriteLine("Authorization checks passed.");
 
 sealed class TestValidator : ITrustedRequestValidator
@@ -213,4 +276,14 @@ sealed class FailingStore : IPermissionPolicyStore
 sealed class FailingAudit : IPermissionAuditSink
 {
     public void Record(PermissionAuditEntry entry) => throw new InvalidOperationException();
+}
+
+sealed class CallbackValidator(Action onSecondCheck) : ITrustedRequestValidator
+{
+    private int _calls;
+    public bool IsTrusted(PermissionRequest request)
+    {
+        if (Interlocked.Increment(ref _calls) == 2) onSecondCheck();
+        return true;
+    }
 }

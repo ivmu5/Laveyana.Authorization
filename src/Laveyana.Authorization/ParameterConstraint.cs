@@ -15,14 +15,14 @@ public sealed record ParameterConstraint(string Parameter, ParameterConstraintKi
 
     internal bool IsValid() =>
         PolicyInput.IsParameterName(Parameter) && !Values.IsDefault &&
-        Values.Length <= 128 && Values.All(v => v is not null && v.Length <= 1024) &&
+        Values.Length <= 128 && Values.All(v => v is not null && v.Length <= 1024 && PolicyInput.IsWellFormedText(v)) &&
         double.IsFinite(Minimum) && double.IsFinite(Maximum) &&
         (Kind switch
         {
             ParameterConstraintKind.NumberRange => double.IsFinite(Minimum) &&
                 double.IsFinite(Maximum) && Minimum <= Maximum,
             ParameterConstraintKind.StringEnum => Values.Length is > 0 and <= 128 &&
-                Values.All(v => v is not null && v.Length <= 1024),
+                Values.All(v => v is not null && v.Length <= 1024 && PolicyInput.IsWellFormedText(v)),
             ParameterConstraintKind.MaximumStringLength or ParameterConstraintKind.MaximumArrayCount
                 or ParameterConstraintKind.MaximumObjectCount => Limit is >= 0 and <= 1_000_000,
             _ => false

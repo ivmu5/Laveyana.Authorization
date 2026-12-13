@@ -37,7 +37,8 @@ public sealed partial class PolicyPermissionEvaluator : IPermissionEvaluator, IP
     public PermissionInspection Inspect(PermissionRequest request, CancellationToken cancellationToken = default) =>
         EvaluateCore(request, true, cancellationToken);
 
-    private PermissionInspection EvaluateCore(PermissionRequest request, bool inspect, CancellationToken cancellationToken)
+    private PermissionInspection EvaluateCore(PermissionRequest request, bool inspect, CancellationToken cancellationToken,
+        long? expectedRevision = null, bool subscriptionOpen = false)
     {
         var trace = new DecisionTrace();
         PermissionDecision decision = PermissionDecision.Deny;
@@ -53,7 +54,8 @@ public sealed partial class PolicyPermissionEvaluator : IPermissionEvaluator, IP
                 lock (_gate)
                 {
                     cancellationToken.ThrowIfCancellationRequested();
-                    decision = EvaluateLocked(request, cancellationToken, out _, preview: inspect, trace: trace);
+                    decision = EvaluateLocked(request, cancellationToken, out _, preview: inspect, trace: trace,
+                        expectedRevision: expectedRevision, subscriptionOpen: subscriptionOpen);
                 }
             }
             return new PermissionInspection(decision, trace.Reason, trace.Revision, trace.RuleId);
@@ -76,14 +78,16 @@ public sealed partial class PolicyPermissionEvaluator : IPermissionEvaluator, IP
 
     private PermissionDecision EvaluateLocked(PermissionRequest request, CancellationToken cancellationToken,
         out long revision, bool confirmationOnly = false, PendingApproval? approval = null,
-        bool preview = false, DecisionTrace? trace = null)
+        bool preview = false, DecisionTrace? trace = null, long? expectedRevision = null,
+        bool subscriptionOpen = false)
     {
         revision = -1;
         var snapshot = _store.Read();
         if (snapshot is null) return Denied(trace, PermissionReason.PolicyUnavailable);
         revision = snapshot.Revision;
         if (trace is not null) trace.Revision = revision;
-        if (approval is not null && approval.Ticket.PolicyRevision != revision)
+        if (expectedRevision is { } expected && expected != revision ||
+            approval is not null && approval.Ticket.PolicyRevision != revision)
             return Denied(trace, PermissionReason.PolicyChanged);
         var utc = _clock.GetUtcNow();
         var stamp = _clock.GetTimestamp();
@@ -94,7 +98,8 @@ public sealed partial class PolicyPermissionEvaluator : IPermissionEvaluator, IP
         }
 
         PermissionRule? grant = null;
-        foreach (var rule in snapshot.Rules)
+        bool ambiguous = false;
+        foreach (var rule in snapshot.Candidates(request))
         {
             if (!rule.Matches(request) || rule.ExpiresAt is { } expiry && expiry <= utc)
                 continue;
@@ -104,16 +109,19 @@ public sealed partial class PolicyPermissionEvaluator : IPermissionEvaluator, IP
                 return Denied(trace, PermissionReason.ExplicitDeny);
             }
             // Do not silently choose a less restrictive grant in ambiguous configurations.
-            if (grant is not null) return Denied(trace, PermissionReason.AmbiguousRules);
-            grant = rule;
+            if (grant is not null) ambiguous = true;
+            else grant = rule;
         }
 
+        if (ambiguous) return Denied(trace, PermissionReason.AmbiguousRules);
         if (grant is null) return Denied(trace, PermissionReason.NoActiveGrant);
         if (trace is not null) trace.RuleId = grant.Id;
-        if (!grant.Constraints.All(c => c.Allows(request.Parameters)))
-            return Denied(trace, PermissionReason.ConstraintRejected);
+        foreach (var constraint in grant.Constraints)
+            if (!constraint.Allows(request.Parameters)) return Denied(trace, PermissionReason.ConstraintRejected);
         if ((confirmationOnly || approval is not null) && grant.Decision != PermissionDecision.RequireConfirmation)
             return Denied(trace, PermissionReason.ConfirmationInvalid);
+        if (subscriptionOpen && (grant.Lifetime == GrantLifetime.Once || grant.Decision != PermissionDecision.Allow))
+            return Denied(trace, PermissionReason.SubscriptionNotAllowed);
         if (grant.Lifetime == GrantLifetime.Once &&
             (_consumed.Contains(grant.Id) || _consumed.Count >= MaximumConsumedGrants))
             return Denied(trace, PermissionReason.OneTimeUnavailable);

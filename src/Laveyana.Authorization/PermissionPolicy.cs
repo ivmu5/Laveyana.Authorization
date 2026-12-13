@@ -1,4 +1,5 @@
 using System.Collections.Immutable;
+using System.Collections.Frozen;
 
 namespace Laveyana.Authorization;
 
@@ -50,6 +51,9 @@ public sealed record PermissionRule(
 public sealed class PolicySnapshot
 {
     public const int MaximumRules = 4096;
+    public const int MaximumConstraintValues = 65_536;
+    public const int MaximumPolicyTextCharacters = 2_097_152;
+    private readonly FrozenDictionary<RuleKey, ImmutableArray<PermissionRule>> _index;
     public long Revision { get; }
     public ImmutableArray<PermissionRule> Rules { get; }
 
@@ -61,8 +65,38 @@ public sealed class PolicySnapshot
         if (entries.Length > MaximumRules || entries.Any(r => r is null || !r.IsValid()) ||
             entries.Select(r => r.Id).Distinct().Count() != entries.Length)
             throw new ArgumentException("Invalid policy rules.", nameof(rules));
+        long characters = 0;
+        int values = 0;
+        foreach (var rule in entries)
+        {
+            characters += rule.SenderId.Length + rule.RecipientId.Length + rule.AuthenticatedKeyId.Length +
+                rule.OperationId.Length + rule.Scope.Length;
+            foreach (var constraint in rule.Constraints)
+            {
+                characters += constraint.Parameter.Length;
+                values += constraint.Values.Length;
+                foreach (var value in constraint.Values) characters += value.Length;
+                if (values > MaximumConstraintValues || characters > MaximumPolicyTextCharacters)
+                    throw new ArgumentException("Policy text or value budget exceeded.", nameof(rules));
+            }
+            if (characters > MaximumPolicyTextCharacters)
+                throw new ArgumentException("Policy text budget exceeded.", nameof(rules));
+        }
         Revision = revision;
         Rules = entries;
+        _index = entries.GroupBy(RuleKey.FromRule).ToFrozenDictionary(g => g.Key, g => g.ToImmutableArray());
+    }
+
+    internal ImmutableArray<PermissionRule> Candidates(PermissionRequest request) =>
+        _index.TryGetValue(RuleKey.FromRequest(request), out var rules) ? rules : [];
+
+    private readonly record struct RuleKey(string Sender, Guid Installation, string Key, string Recipient,
+        string Operation, int Version, PermissionOperationKind Kind, string Scope)
+    {
+        internal static RuleKey FromRule(PermissionRule r) => new(r.SenderId, r.InstallationId,
+            r.AuthenticatedKeyId, r.RecipientId, r.OperationId, r.ContractVersion, r.Kind, r.Scope);
+        internal static RuleKey FromRequest(PermissionRequest r) => new(r.SenderId, r.InstallationId,
+            r.AuthenticatedKeyId, r.RecipientId, r.OperationId, r.ContractVersion, r.Kind, r.Scope);
     }
 }
 
@@ -138,7 +172,20 @@ internal static class PolicyInput
         value.All(c => c is >= 'a' and <= 'z' or >= 'A' and <= 'Z' or >= '0' and <= '9' or '_' or '-' or '.');
 
     internal static bool IsScope(string? value) =>
-        value is not null && value.Length <= 256 && !value.Any(char.IsControl);
+        value is not null && value.Length <= 256 && !value.Any(char.IsControl) && IsWellFormedText(value);
+
+    internal static bool IsWellFormedText(string value)
+    {
+        for (int i = 0; i < value.Length; i++)
+        {
+            if (char.IsHighSurrogate(value[i]))
+            {
+                if (++i >= value.Length || !char.IsLowSurrogate(value[i])) return false;
+            }
+            else if (char.IsLowSurrogate(value[i])) return false;
+        }
+        return true;
+    }
 
     internal static bool IsKind(PermissionOperationKind kind) =>
         kind is PermissionOperationKind.Command or PermissionOperationKind.Query or
