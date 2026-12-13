@@ -120,7 +120,7 @@ public sealed class PolicyPermissionEvaluator : IPermissionEvaluator
                 rate = new RateState(acceptedLimit);
                 _rates.Add(grant.Id, rate);
             }
-            rate.Timestamps.Enqueue(stamp);
+            rate.Timestamps.Enqueue(_clock.GetTimestamp());
             _rateEntries++;
         }
         if (grant.Lifetime == GrantLifetime.Once) _consumed.Add(grant.Id);
