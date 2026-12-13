@@ -1,0 +1,8 @@
+<Solution>
+    <Folder Name="/src/">
+        <Project Path="src/Laveyana.Authorization/Laveyana.Authorization.csproj" />
+    </Folder>
+    <Folder Name="/tests/">
+        <Project Path="tests/Laveyana.Authorization.Checks/Laveyana.Authorization.Checks.csproj" />
+    </Folder>
+</Solution>

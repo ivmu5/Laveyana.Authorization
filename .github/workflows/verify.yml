@@ -1,0 +1,28 @@
+name: Verify
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+      - run: dotnet restore Laveyana.Authorization.slnx
+      - run: dotnet build Laveyana.Authorization.slnx -c Release --no-restore
+      - run: dotnet run --project tests/Laveyana.Authorization.Checks -c Release --no-build
+      - run: dotnet pack src/Laveyana.Authorization -c Release --no-build -o artifacts/packages
+      - uses: actions/upload-artifact@v4
+        with:
+          name: packages-${{ matrix.os }}
+          path: artifacts/packages
+          if-no-files-found: error
