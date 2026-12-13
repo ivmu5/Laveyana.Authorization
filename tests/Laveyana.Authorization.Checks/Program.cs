@@ -65,11 +65,11 @@ await Expect(request with { SessionId = Guid.NewGuid() }, PermissionDecision.Den
 await Expect(request, PermissionDecision.Allow, "Session grant");
 Replace(rule with { Decision = PermissionDecision.RequireConfirmation });
 await Expect(request, PermissionDecision.RequireConfirmation, "Confirmation is not allow");
-Replace(rule with { Lifetime = GrantLifetime.Once });
+Replace(rule with { Lifetime = GrantLifetime.Once, SessionId = request.SessionId });
 var results = await Task.WhenAll(Enumerable.Range(0, 64).Select(_ => Task.Run(async () =>
     await evaluator.EvaluateAsync(request with { RequestId = Guid.NewGuid() }))));
 Check(results.Count(x => x == PermissionDecision.Allow) == 1, "Once must be atomic");
-Replace(rule with { Lifetime = GrantLifetime.Once });
+Replace(rule with { Lifetime = GrantLifetime.Once, SessionId = request.SessionId });
 await Expect(request, PermissionDecision.Deny, "Revision cannot restore consumed ID");
 Replace(rule with { Id = Guid.NewGuid(), RateLimit = new PermissionRateLimit(3, TimeSpan.FromSeconds(1)) });
 results = await Task.WhenAll(Enumerable.Range(0, 64).Select(_ => Task.Run(async () =>
