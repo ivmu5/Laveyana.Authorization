@@ -2,17 +2,28 @@
 
 [English](README.md) | Русский
 
-Контракты авторизации отдельных операций с запретом доступа по умолчанию.
+Гранулярная авторизация операций на стороне получателя. Запрет по умолчанию, независимо от транспорта и интерфейса. Лицензия MIT.
 
 ## Состояние
 
-Начальная заготовка. Не готова к промышленному использованию. Не требует MAUI, сетевых сервисов или других пакетов Laveyana. Межбиблиотечные зависимости будут добавлены после согласования API. Сборка и выполнение проверок пока не подтверждены.
+Кандидат в разработке: точные разрешения, неизменяемые снимки политик в памяти, типизированные ограничения параметров, скользящие лимиты частоты и одноразовые разрешения, привязанные к сессии. Запрос подтверждения не разрешает выполнение операции. Реальный адаптер аутентификации, согласование подтверждений, аудит и долговременное хранилище ещё не завершены.
 
-Метаданные запроса разрешения для конкретной операции, решения разрешить/запретить/запросить подтверждение и реализация, запрещающая все операции. Хранилище политик, интерфейс подтверждения и проверка доверия ещё не реализованы.
+## Использование
+
+```csharp
+using Laveyana.Authorization;
+
+var store = new InMemoryPermissionPolicyStore();
+IPermissionEvaluator evaluator = new PolicyPermissionEvaluator(store, trustedValidator);
+var decision = await evaluator.EvaluateAsync(validatedRequest, cancellationToken);
+// Выполнять обработчик только при PermissionDecision.Allow.
+```
+
+Приложение предоставляет trustedValidator и validatedRequest на доверенной границе аутентификации и валидации схемы. Нельзя считать входящий DTO доказательством личности. Пустая политика запрещает всё. Точные контракты и ограничения описаны в [HANDOFF](docs/integration/HANDOFF.md).
 
 ## Сборка и проверки
 
-Требуется SDK .NET 10. Проверки — консольный проект без сторонних пакетов; ненулевой код завершения означает ошибку. GitHub Actions собирает проект на Windows и Linux, запускает проверки и сохраняет NuGet-пакеты как артефакты. Публикация на NuGet.org не включена.
+SDK .NET 10. Консольные проверки без сторонних пакетов, CI Windows/Linux, пакеты только как артефакты.
 
 ```sh
 dotnet restore Laveyana.Authorization.slnx
@@ -21,30 +32,4 @@ dotnet run --project tests/Laveyana.Authorization.Checks -c Release --no-build
 dotnet pack src/Laveyana.Authorization -c Release --no-build -o artifacts/packages
 ```
 
-## Пример API
-
-```csharp
-using Laveyana.Authorization;
-
-IPermissionEvaluator policy = new DenyAllPermissionEvaluator();
-var result = await policy.EvaluateAsync(
-    new PermissionRequest("sender", "target", "key-id", "lavpulse.playback.volume.set", 1));
-```
-
-## Структура
-
-```text
-src/Laveyana.Authorization/
-tests/Laveyana.Authorization.Checks/
-.github/workflows/verify.yml
-Directory.Build.props
-Laveyana.Authorization.slnx
-```
-
-## Дальнейшее развитие
-
-Подключить аутентифицированные идентичности, Registry и Contracts. Реализовать политики по отправителю, получателю, операции и версии контракта; проверять ограничения параметров, подтверждения, отзыв, частоту вызовов и аудит у получателя.
-
-## Лицензия
-
-[MIT](LICENSE). Лицензия относится к этой библиотеке, а не к конечным приложениям.
+[Лицензия MIT](LICENSE)
