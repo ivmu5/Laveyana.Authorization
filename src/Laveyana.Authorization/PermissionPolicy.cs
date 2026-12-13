@@ -118,6 +118,10 @@ internal static class PolicyInput
         !string.IsNullOrEmpty(value) && value.Length <= 128 &&
         value.All(c => c is >= 'a' and <= 'z' or >= 'A' and <= 'Z' or >= '0' and <= '9' or '-' or '_');
 
+    internal static bool IsParameterName(string? value) =>
+        !string.IsNullOrEmpty(value) && value.Length <= 128 &&
+        value.All(c => c is >= 'a' and <= 'z' or >= 'A' and <= 'Z' or >= '0' and <= '9' or '_' or '-' or '.');
+
     internal static bool IsScope(string? value) =>
         value is not null && value.Length <= 256 && !value.Any(char.IsControl);
 
@@ -132,7 +136,8 @@ internal static class PolicyInput
         request.InstallationId != Guid.Empty && request.SessionId != Guid.Empty &&
         request.RequestId != Guid.Empty && IsKind(request.Kind) && IsScope(request.Scope) &&
         request.Parameters is not null && request.Parameters.Count <= 64 &&
-        request.Parameters.KeyComparer.Equals(StringComparer.Ordinal) &&
-        request.Parameters.All(p => IsIdentifier(p.Key, 128) &&
+        (ReferenceEquals(request.Parameters.KeyComparer, StringComparer.Ordinal) ||
+            ReferenceEquals(request.Parameters.KeyComparer, EqualityComparer<string>.Default)) &&
+        request.Parameters.All(p => IsParameterName(p.Key) &&
             p.Value.ValueKind != System.Text.Json.JsonValueKind.Undefined);
 }
