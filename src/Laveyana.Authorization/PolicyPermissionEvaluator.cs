@@ -16,6 +16,7 @@ public sealed partial class PolicyPermissionEvaluator : IPermissionEvaluator, IP
     private readonly Dictionary<Guid, RateState> _rates = new();
     private int _rateEntries;
     private int _sweepCounter;
+    private long _highestObservedRevision = -1;
 
     public PolicyPermissionEvaluator(IPermissionPolicyStore store, ITrustedRequestValidator validator,
         TimeProvider? clock = null) : this(store, validator, clock, null) { }
@@ -82,7 +83,7 @@ public sealed partial class PolicyPermissionEvaluator : IPermissionEvaluator, IP
         bool subscriptionOpen = false)
     {
         revision = -1;
-        var snapshot = _store.Read();
+        var snapshot = ReadPolicyLocked();
         if (snapshot is null) return Denied(trace, PermissionReason.PolicyUnavailable);
         revision = snapshot.Revision;
         if (trace is not null) trace.Revision = revision;
@@ -153,7 +154,7 @@ public sealed partial class PolicyPermissionEvaluator : IPermissionEvaluator, IP
         if (!_validator.IsTrusted(request)) return Denied(trace, PermissionReason.UntrustedRequest);
         if (grant.ExpiresAt is { } finalExpiry && finalExpiry <= _clock.GetUtcNow())
             return Denied(trace, PermissionReason.NoActiveGrant);
-        if (_store.Read()?.Revision != snapshot.Revision) return Denied(trace, PermissionReason.PolicyChanged);
+        if (ReadPolicyLocked()?.Revision != snapshot.Revision) return Denied(trace, PermissionReason.PolicyChanged);
         cancellationToken.ThrowIfCancellationRequested();
 
         // Confirmation is not a permission and must not consume an allow quota.
@@ -183,6 +184,15 @@ public sealed partial class PolicyPermissionEvaluator : IPermissionEvaluator, IP
         if (grant.Lifetime == GrantLifetime.Once) _consumed.Add(grant.Id);
         if (trace is not null) trace.Reason = PermissionReason.Granted;
         return PermissionDecision.Allow;
+    }
+
+    // Detect rollback during this evaluator lifetime. Durable anti-rollback remains a host responsibility.
+    private PolicySnapshot? ReadPolicyLocked()
+    {
+        var snapshot = _store.Read();
+        if (snapshot is null || snapshot.Revision < _highestObservedRevision) return null;
+        _highestObservedRevision = snapshot.Revision;
+        return snapshot;
     }
 
     private void Prune(RateState state, long stamp)

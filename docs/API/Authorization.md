@@ -29,3 +29,7 @@ Use `PolicyPermissionEvaluator.TryOpenSubscription` for Event/Stream; do not sub
 ## Verification
 
 See [HANDOFF](../integration/HANDOFF.md) and the PR CI results for exact candidate SHA, independent tests and unverified integration boundaries.
+
+## Runtime limits
+
+The evaluator rejects revisions lower than the highest revision observed in its lifetime. Durable rollback resistance is still the host's responsibility. Confirmation storage allows at most 16 entries per session and 256 total including tombstones; terminal entries release their parameter data. The host/UI must release any copies it retains.

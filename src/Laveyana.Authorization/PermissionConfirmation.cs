@@ -22,6 +22,7 @@ public interface IPermissionConfirmationService
 public sealed partial class PolicyPermissionEvaluator
 {
     private const int MaximumPendingConfirmations = 256;
+    private const int MaximumConfirmationsPerSession = 16;
     private const int MaximumConfirmationParameterChars = 32_768;
     private readonly Dictionary<Guid, PendingApproval> _approvals = new();
 
@@ -40,6 +41,7 @@ public sealed partial class PolicyPermissionEvaluator
                 long now = _clock.GetTimestamp();
                 SweepApprovals(now);
                 if (_approvals.Count >= MaximumPendingConfirmations ||
+                    _approvals.Values.Count(a => a.Ticket.Request.SessionId == request.SessionId) >= MaximumConfirmationsPerSession ||
                     _approvals.Values.Any(a => a.Ticket.Request.SessionId == request.SessionId &&
                         a.Ticket.Request.RequestId == request.RequestId))
                     return null;
@@ -67,12 +69,14 @@ public sealed partial class PolicyPermissionEvaluator
                 SweepApprovals(_clock.GetTimestamp());
                 if (!_approvals.TryGetValue(confirmationId, out var item) || item.State != ApprovalState.Pending)
                     return false;
-                if (_store.Read()?.Revision != item.Ticket.PolicyRevision || !_validator.IsTrusted(item.Ticket.Request))
+                if (ReadPolicyLocked()?.Revision != item.Ticket.PolicyRevision || !_validator.IsTrusted(item.Ticket.Request) ||
+                    IsExpired(item, _clock.GetTimestamp()))
                 {
-                    item.State = ApprovalState.Terminal;
+                    item.Terminate();
                     return false;
                 }
-                item.State = approved ? ApprovalState.Approved : ApprovalState.Terminal;
+                if (approved) item.State = ApprovalState.Approved;
+                else item.Terminate();
                 return true;
             }
             catch (Exception) { return false; }
@@ -85,7 +89,7 @@ public sealed partial class PolicyPermissionEvaluator
         {
             if (!_approvals.TryGetValue(confirmationId, out var item) || item.State == ApprovalState.Terminal)
                 return false;
-            item.State = ApprovalState.Terminal;
+            item.Terminate();
             return true;
         }
     }
@@ -101,11 +105,12 @@ public sealed partial class PolicyPermissionEvaluator
             {
                 if (!_approvals.TryGetValue(confirmationId, out var item) || item.State != ApprovalState.Approved)
                     return Denied(trace, PermissionReason.ConfirmationInvalid);
-                item.State = ApprovalState.Terminal;
+                var original = item.Ticket.Request;
+                item.Terminate();
                 trace.Revision = item.Ticket.PolicyRevision;
                 cancellationToken.ThrowIfCancellationRequested();
                 if (IsExpired(item, _clock.GetTimestamp()) || !PolicyInput.IsRequestValid(request) ||
-                    !SameRequest(item.Ticket.Request, request))
+                    !SameRequest(original, request))
                     return Denied(trace, PermissionReason.ConfirmationInvalid);
                 if (!_validator.IsTrusted(request)) return Denied(trace, PermissionReason.UntrustedRequest);
                 decision = EvaluateLocked(request, cancellationToken, out _, approval: item, trace: trace);
@@ -158,9 +163,17 @@ public sealed partial class PolicyPermissionEvaluator
 
     private sealed class PendingApproval(PermissionConfirmation ticket, long created, TimeSpan timeout)
     {
-        internal PermissionConfirmation Ticket { get; } = ticket;
+        internal PermissionConfirmation Ticket { get; private set; } = ticket;
         internal long Created { get; } = created;
         internal TimeSpan Timeout { get; } = timeout;
         internal ApprovalState State { get; set; }
+
+        internal void Terminate()
+        {
+            State = ApprovalState.Terminal;
+            // Retain identity and request ID only for the replay tombstone, not parameter data.
+            Ticket = Ticket with { Request = Ticket.Request with
+                { Parameters = ImmutableDictionary<string, JsonElement>.Empty } };
+        }
     }
 }

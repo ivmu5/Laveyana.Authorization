@@ -250,6 +250,55 @@ Replace(rule);
 var changingValidator = new CallbackValidator(() => Replace(rule));
 var changingEvaluator = new PolicyPermissionEvaluator(store, changingValidator, clock);
 Check(await changingEvaluator.EvaluateAsync(request) == PermissionDecision.Deny, "Policy revision race");
+// R07: reject a provider rollback even if a stale snapshot contains valid rules.
+var rollbackStore = new MutableStore(new PolicySnapshot(10, [rule]));
+var rollbackEvaluator = new PolicyPermissionEvaluator(rollbackStore, validator, clock);
+Check(await rollbackEvaluator.EvaluateAsync(request) == PermissionDecision.Allow, "Initial revision");
+rollbackStore.Current = new PolicySnapshot(11, []);
+Check(await rollbackEvaluator.EvaluateAsync(request) == PermissionDecision.Deny, "Revoked at newer revision");
+rollbackStore.Current = new PolicySnapshot(10, [rule]);
+Check(await rollbackEvaluator.EvaluateAsync(request) == PermissionDecision.Deny, "Rollback denied");
+rollbackStore.Current = new PolicySnapshot(12, [rule]);
+Check(await rollbackEvaluator.EvaluateAsync(request) == PermissionDecision.Allow, "New revision after rollback");
+
+// Confirmation flood is bounded per authenticated session, terminal entries retain the replay slot.
+var approvalStore = new InMemoryPermissionPolicyStore(new PolicySnapshot(1,
+    [rule with { Decision = PermissionDecision.RequireConfirmation }]));
+var approvalEvaluator = new PolicyPermissionEvaluator(approvalStore, validator, clock);
+var tickets = Enumerable.Range(0, 16).Select(_ => approvalEvaluator.BeginConfirmation(
+    request with { RequestId = Guid.NewGuid() }, timeout) ?? throw new Exception("Confirmation capacity")).ToArray();
+Check(approvalEvaluator.BeginConfirmation(request with { RequestId = Guid.NewGuid() }, timeout) is null, "Per-session cap");
+Check(approvalEvaluator.CancelConfirmation(tickets[0].Id), "Cancel at capacity");
+Check(approvalEvaluator.BeginConfirmation(request with { RequestId = Guid.NewGuid() }, timeout) is null, "Tombstone preserves cap");
+Check(approvalEvaluator.BeginConfirmation(request with { SessionId = Guid.NewGuid(), RequestId = Guid.NewGuid() }, timeout) is not null,
+    "Other session not starved by one session");
+clock.Advance(timeout);
+Check(approvalEvaluator.BeginConfirmation(request with { RequestId = Guid.NewGuid() }, timeout) is not null, "Expired ticket cleanup");
+
+// Smoke load test: measured results, not a machine-independent performance threshold.
+var loadRules = Enumerable.Range(0, 4095).Select(i => rule with
+    { Id = Guid.NewGuid(), OperationId = "load.operation." + i }).Append(rule).ToArray();
+var loadEvaluator = new PolicyPermissionEvaluator(new InMemoryPermissionPolicyStore(new PolicySnapshot(1, loadRules)), validator);
+const int loadCount = 100_000;
+for (int i = 0; i < 1000; i++)
+    Check(loadEvaluator.EvaluateAsync(request).Result == PermissionDecision.Allow, "Warmup");
+long beforeAlloc = GC.GetAllocatedBytesForCurrentThread();
+var timer = System.Diagnostics.Stopwatch.StartNew();
+for (int i = 0; i < loadCount; i++)
+    Check(loadEvaluator.EvaluateAsync(request).Result == PermissionDecision.Allow, "Load admission");
+timer.Stop();
+long allocated = GC.GetAllocatedBytesForCurrentThread() - beforeAlloc;
+Console.WriteLine($"Authorization load: rules={loadRules.Length}, requests={loadCount}, elapsed_ms={timer.Elapsed.TotalMilliseconds:F3}, bytes_per_request={(double)allocated / loadCount:F2}");
+var parallelTimer = System.Diagnostics.Stopwatch.StartNew();
+int accepted = 0;
+Parallel.For(0, loadCount, _ =>
+{
+    if (loadEvaluator.EvaluateAsync(request).Result == PermissionDecision.Allow)
+        Interlocked.Increment(ref accepted);
+});
+parallelTimer.Stop();
+Check(accepted == loadCount, "Parallel load admissions");
+Console.WriteLine($"Authorization parallel load: requests={loadCount}, elapsed_ms={parallelTimer.Elapsed.TotalMilliseconds:F3}");
 Console.WriteLine("Authorization checks passed.");
 
 sealed class TestValidator : ITrustedRequestValidator
@@ -286,4 +335,10 @@ sealed class CallbackValidator(Action onSecondCheck) : ITrustedRequestValidator
         if (Interlocked.Increment(ref _calls) == 2) onSecondCheck();
         return true;
     }
+}
+
+sealed class MutableStore(PolicySnapshot current) : IPermissionPolicyStore
+{
+    public PolicySnapshot Current { get; set; } = current;
+    public PolicySnapshot Read() => Current;
 }
